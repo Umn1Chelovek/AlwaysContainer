@@ -1,0 +1,6 @@
+.DS_Store
+**/DerivedData/
+Upstream/LiveContainer/archive/
+Upstream/LiveContainer/*.ipa
+Upstream/LiveContainer/*.xcarchive/
+Upstream/LiveContainer/tmp/

@@ -1,0 +1,127 @@
+name: AlwaysContainer iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alwayscontainer-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Archive and package IPA
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      SCHEME: LiveContainer
+      ARCHIVE_PATH: archive
+      UPSTREAM_DIR: Upstream/LiveContainer
+      UPSTREAM_REPOSITORY: https://github.com/LiveContainer/LiveContainer.git
+      UPSTREAM_COMMIT: b0f53e8934df325970e9b6ff52932a43b585c424
+
+    steps:
+      - name: Checkout AlwaysContainer
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.2"
+
+      - name: Fetch pinned LiveContainer source and dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$UPSTREAM_DIR")"
+          git clone "$UPSTREAM_REPOSITORY" "$UPSTREAM_DIR"
+          git -C "$UPSTREAM_DIR" checkout --detach "$UPSTREAM_COMMIT"
+          git -C "$UPSTREAM_DIR" submodule sync --recursive
+          git -C "$UPSTREAM_DIR" submodule update --init --recursive
+          test -f "$UPSTREAM_DIR/LiveContainer.xcodeproj/project.pbxproj"
+          test -f "$UPSTREAM_DIR/.github/prepare_dependencies.sh"
+          test -f "$UPSTREAM_DIR/.github/build_github.sh"
+          git -C "$UPSTREAM_DIR" rev-parse HEAD
+          git -C "$UPSTREAM_DIR" submodule status --recursive
+          xcodebuild -version
+
+      - name: Apply AlwaysContainer branding
+        run: python3 Scripts/prepare_branding.py "$UPSTREAM_DIR"
+
+      - name: Prepare upstream dependencies
+        working-directory: Upstream/LiveContainer
+        run: |
+          set -euo pipefail
+          sh .github/prepare_dependencies.sh
+
+      - name: Archive iOS app
+        working-directory: Upstream/LiveContainer
+        env:
+          SCHEME: LiveContainer
+          ARCHIVE_PATH: archive
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -archivePath "$ARCHIVE_PATH" \
+            -scheme "$SCHEME" \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release | xcpretty
+
+      - name: Package IPA variants
+        working-directory: Upstream/LiveContainer
+        env:
+          scheme: LiveContainer
+          archive_path: archive
+        run: |
+          set -euo pipefail
+          sh .github/build_github.sh
+          test -s "$scheme.ipa"
+          test -s "$scheme+SideStore.ipa"
+          cp "$scheme.ipa" "$GITHUB_WORKSPACE/AlwaysContainer.ipa"
+          cp "$scheme+SideStore.ipa" "$GITHUB_WORKSPACE/AlwaysContainer+SideStore.ipa"
+
+      - name: Upload IPA artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: AlwaysContainer-IPA
+          path: |
+            AlwaysContainer.ipa
+            AlwaysContainer+SideStore.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub prerelease
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download IPA artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: AlwaysContainer-IPA
+          path: dist
+
+      - name: Publish both IPA variants
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: alwayscontainer-nightly-${{ github.run_number }}-${{ github.run_attempt }}
+          name: "AlwaysContainer Nightly #${{ github.run_number }}"
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/AlwaysContainer.ipa
+            dist/AlwaysContainer+SideStore.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
