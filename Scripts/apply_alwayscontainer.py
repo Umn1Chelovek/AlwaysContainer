@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the AlwaysContainer core patch to the pinned LiveContainer source tree."""
+"""Apply AlwaysContainer changes to the pinned LiveContainer source tree."""
 
 from __future__ import annotations
 
@@ -14,39 +14,33 @@ class PatchError(RuntimeError):
 
 
 def matching_brace(source: str, open_index: int) -> int:
-    """Find the matching closing brace while ignoring Swift strings/comments."""
     if open_index >= len(source) or source[open_index] != "{":
-        raise PatchError("Expected an opening brace while locating a Swift block")
-
+        raise PatchError("Expected an opening brace")
     depth = 0
     i = open_index
     state = "code"
-    block_comment_depth = 0
-
+    comment_depth = 0
     while i < len(source):
         ch = source[i]
         nxt = source[i + 1] if i + 1 < len(source) else ""
-
-        if state == "line_comment":
+        if state == "line":
             if ch == "\n":
                 state = "code"
             i += 1
             continue
-
-        if state == "block_comment":
+        if state == "block":
             if ch == "/" and nxt == "*":
-                block_comment_depth += 1
+                comment_depth += 1
                 i += 2
                 continue
             if ch == "*" and nxt == "/":
-                block_comment_depth -= 1
+                comment_depth -= 1
                 i += 2
-                if block_comment_depth == 0:
+                if comment_depth == 0:
                     state = "code"
                 continue
             i += 1
             continue
-
         if state == "string":
             if ch == "\\":
                 i += 2
@@ -55,14 +49,13 @@ def matching_brace(source: str, open_index: int) -> int:
                 state = "code"
             i += 1
             continue
-
         if ch == "/" and nxt == "/":
-            state = "line_comment"
+            state = "line"
             i += 2
             continue
         if ch == "/" and nxt == "*":
-            state = "block_comment"
-            block_comment_depth = 1
+            state = "block"
+            comment_depth = 1
             i += 2
             continue
         if ch == '"':
@@ -76,23 +69,17 @@ def matching_brace(source: str, open_index: int) -> int:
             if depth == 0:
                 return i
         i += 1
+    raise PatchError("Unbalanced braces in Swift source")
 
-    raise PatchError("Unbalanced braces in Swift source; refusing to patch")
 
-
-def replace_swift_block(source: str, signature: str, replacement: str) -> str:
-    """Replace a complete Swift declaration/block, preserving surrounding text."""
-    start = source.find(signature)
+def replace_block(source: str, signature: str, replacement: str, search_from: int = 0) -> str:
+    start = source.find(signature, search_from)
     if start < 0:
         if replacement.strip() in source:
             return source
         raise PatchError(f"Upstream anchor not found: {signature!r}")
-
-    if signature.rstrip().endswith("{"):
-        brace = start + signature.rfind("{")
-    else:
-        brace = source.find("{", start + len(signature))
-    if brace < 0:
+    brace = start + signature.rfind("{") if signature.rstrip().endswith("{") else source.find("{", start + len(signature))
+    if brace < start:
         raise PatchError(f"Opening brace not found after: {signature!r}")
     end = matching_brace(source, brace)
     return source[:start] + replacement.rstrip() + source[end + 1:]
@@ -102,8 +89,6 @@ def replace_once(source: str, old: str, new: str, label: str) -> str:
     if new in source:
         return source
     count = source.count(old)
-    if count == 0:
-        raise PatchError(f"Upstream anchor not found for {label}")
     if count != 1:
         raise PatchError(f"Expected one match for {label}, found {count}")
     return source.replace(old, new, 1)
@@ -116,8 +101,10 @@ def write_if_changed(path: Path, content: str) -> None:
 
 def patch_app_model(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
-    signature = "    public var shouldLaunchInMultitaskMode : Bool {"
-    replacement = '''    public var shouldLaunchInMultitaskMode : Bool {
+    source = replace_block(
+        source,
+        "    public var shouldLaunchInMultitaskMode : Bool {",
+        '''    public var shouldLaunchInMultitaskMode : Bool {
         get {
             if #available(iOS 16.0, *) {
                 ACRuntime.prepare()
@@ -126,15 +113,13 @@ def patch_app_model(path: Path) -> None:
                 return false
             }
         }
-    }'''
-    updated = replace_swift_block(source, signature, replacement)
-
-    # Force the central launch coordinator to use virtual guest sessions for
-    # every non-classic app, even when an upstream UI action explicitly passes
-    # multitask: false (the original app has a per-app toggle for that).
-    launch_mode_anchor = '''        let classicMode = appInfo.defaultClassicMode
-        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false'''
-    launch_mode_replacement = '''        let classicMode = appInfo.defaultClassicMode
+    }''',
+    )
+    source = replace_once(
+        source,
+        '''        let classicMode = appInfo.defaultClassicMode
+        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false''',
+        '''        let classicMode = appInfo.defaultClassicMode
         let multitask: Bool
         if classicMode == 0 {
             if #available(iOS 16.0, *) {
@@ -145,28 +130,21 @@ def patch_app_model(path: Path) -> None:
             }
         } else {
             multitask = false
-        }
-        ACRuntime.clearInactiveLibraryFilter()'''
-    updated = replace_once(
-        updated,
-        launch_mode_anchor,
-        launch_mode_replacement,
+        }''',
         "automatic virtual-session launch policy",
     )
-    write_if_changed(path, updated)
+    write_if_changed(path, source)
 
 
 def patch_dock(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
-
     source = replace_once(
         source,
         "    @Published @objc var isCollapsed: Bool = false",
         "    @Published @objc var isCollapsed: Bool = true",
         "collapsed dock default state",
     )
-
-    source = replace_swift_block(
+    source = replace_block(
         source,
         "    public var adaptiveIconSize: CGFloat {",
         "    public var adaptiveIconSize: CGFloat {\n        return 52\n    }",
@@ -195,8 +173,8 @@ def patch_dock(path: Path) -> None:
             targetY = top ? safe.top + 12 : bounds.height - safe.bottom - targetHeight - 12
         } else {
             let visibleIcons = min(max(apps.count, 1), 5)
-            targetWidth = min(bounds.width - 20, max(190, CGFloat(visibleIcons) * 62 + 126))
-            targetHeight = 82
+            targetWidth = min(bounds.width - 20, max(140, CGFloat(visibleIcons) * 56 + 100))
+            targetHeight = 72
             targetX = (bounds.width - targetWidth) / 2
             targetY = bounds.height - safe.bottom - targetHeight - 12
         }
@@ -204,100 +182,90 @@ def patch_dock(path: Path) -> None:
         let frame = CGRect(x: max(8, targetX), y: max(8, targetY), width: targetWidth, height: targetHeight)
         applyNewFrame(frame, for: hostingController, animated: animated)
     }'''
-    source = replace_swift_block(source, "    private func updateDockFrame(animated: Bool = true) {", update_frame)
+    source = replace_block(source, "    private func updateDockFrame(animated: Bool = true) {", update_frame)
 
     dock_struct = source.find("public struct MultitaskDockSwiftView: View {")
     if dock_struct < 0:
         raise PatchError("Could not find MultitaskDockSwiftView")
     body_signature = "    public var body: some View {"
-    body_start = source.find(body_signature, dock_struct)
-    if body_start < 0:
+    if source.find(body_signature, dock_struct) < 0:
         raise PatchError("Could not find MultitaskDockSwiftView.body")
 
     new_body = '''    public var body: some View {
-        Group {
-            if dockManager.isCollapsed {
-                Button {
-                    dockManager.toggleDockCollapse()
-                } label: {
-                    ZStack {
-                        Circle().fill(.ultraThinMaterial)
-                        Circle().stroke(Color.white.opacity(0.35), lineWidth: 1)
-                        Image(systemName: "infinity")
-                            .font(.system(size: 25, weight: .semibold))
-                            .foregroundStyle(.purple)
-                    }
-                    .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 5)
-                    .frame(width: 58, height: 58)
-                }
-                .buttonStyle(.plain)
-            } else {
-                HStack(spacing: 9) {
-                    Button {
-                        dockManager.toggleDockCollapse()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 34, height: 50)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+        GeometryReader { geometry in
+            Group {
+                if dockManager.isCollapsed {
+                    CollapsedDockView(isHidden: dockManager.isDockHidden)
+                        .onTapGesture {
+                            dockManager.toggleDockCollapse()
+                        }
+                } else {
+                    HStack(spacing: 8) {
+                        CollapseButtonView()
+                            .onTapGesture {
+                                dockManager.toggleDockCollapse()
+                            }
 
-                    ScrollView(.horizontal, showsIndicators: true) {
-                        HStack(spacing: 9) {
-                            ForEach(dockManager.apps) { app in
-                                VStack(spacing: 3) {
-                                    AppIconView(app: app)
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.65))
-                                        .frame(width: 9, height: 2)
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            HStack(spacing: 8) {
+                                ForEach(dockManager.apps) { app in
+                                    VStack(spacing: 3) {
+                                        AppIconView(app: app)
+                                        Capsule()
+                                            .fill(Color.primary.opacity(0.65))
+                                            .frame(width: 9, height: 2)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 2)
                         }
-                        .padding(.horizontal, 2)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 58)
-
-                    Button(action: ACRuntime.openAppLibrary) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .frame(width: 34, height: 50)
-                            .contentShape(Rectangle())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background {
+                        RoundedRectangle(cornerRadius: 25, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                                    .stroke(Color.white.opacity(0.30), lineWidth: 1)
+                            }
+                            .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open app library")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .background {
-                    let style = LCUtils.appGroupUserDefault.string(forKey: ACRuntime.dockStyleKey)
-                        ?? ACDockStyle.macOS.rawValue
-                    let radius: CGFloat = style == ACDockStyle.macOS.rawValue ? 25 : (style == ACDockStyle.windows11.rawValue ? 18 : 28)
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                .fill(style == ACDockStyle.windows11.rawValue ? Color.blue.opacity(0.10) : Color.primary.opacity(0.035))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                .stroke(Color.white.opacity(0.30), lineWidth: 1)
-                        }
-                        .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            .opacity(dockManager.isDockHidden ? 0.4 : 1.0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.clear)
+        .ignoresSafeArea()
+        .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isCollapsed)
+        .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isDockHidden)
     }'''
-    source = replace_swift_block(source, body_signature, new_body)
+    source = replace_block(source, body_signature, new_body, search_from=dock_struct)
 
-    icon_anchor = """        .contentShape(Rectangle())
+    collapsed_struct = source.find("struct CollapsedDockView: View {")
+    if collapsed_struct < 0:
+        raise PatchError("Could not find CollapsedDockView")
+    collapsed_body = '''    var body: some View {
+        ZStack {
+            Circle().fill(.ultraThinMaterial)
+            Circle().stroke(Color.white.opacity(0.35), lineWidth: 1)
+            Image(systemName: isHidden ? "eye.slash" : "infinity")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(.purple)
+        }
+        .frame(width: 58, height: 58)
+        .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 5)
+    }'''
+    source = replace_block(source, "    var body: some View {", collapsed_body, search_from=collapsed_struct)
+
+    icon_anchor = '''        .contentShape(Rectangle())
     }
     
-    private func loadAppIcon() {"""
-    icon_replacement = """        .contentShape(Rectangle())
+    private func loadAppIcon() {'''
+    icon_replacement = '''        .contentShape(Rectangle())
         .contextMenu {
             Button(role: .destructive) {
                 if let view = app.view,
@@ -310,10 +278,9 @@ def patch_dock(path: Path) -> None:
         }
     }
     
-    private func loadAppIcon() {"""
+    private func loadAppIcon() {'''
     source = replace_once(source, icon_anchor, icon_replacement, "per-session close context menu")
     write_if_changed(path, source)
-
 
 
 def patch_decorated_header(path: Path) -> None:
@@ -326,29 +293,6 @@ def patch_decorated_header(path: Path) -> None:
     )
     write_if_changed(path, source)
 
-def patch_app_list(path: Path) -> None:
-    source = path.read_text(encoding="utf-8")
-    source = replace_once(
-        source,
-        "        let apps = sortedApps",
-        """        let onlyInactive = LCUtils.appGroupUserDefault.bool(forKey: ACRuntime.inactiveLibraryKey)
-        let apps = sortedApps.filter { app in
-            guard onlyInactive else { return true }
-            return !app.uiContainers.contains { MultitaskManager.isUsing(container: $0.folderName) }
-        }""",
-        "inactive-only app library filter",
-    )
-    source = replace_once(
-        source,
-        "        let apps = sortedHiddenApps",
-        """        let onlyInactive = LCUtils.appGroupUserDefault.bool(forKey: ACRuntime.inactiveLibraryKey)
-        let apps = sortedHiddenApps.filter { app in
-            guard onlyInactive else { return true }
-            return !app.uiContainers.contains { MultitaskManager.isUsing(container: $0.folderName) }
-        }""",
-        "inactive-only hidden app filter",
-    )
-    write_if_changed(path, source)
 
 def patch_settings(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
@@ -361,7 +305,7 @@ def patch_settings(path: Path) -> None:
                         Label("AlwaysContainer", systemImage: "infinity")
                     }
                 } footer: {
-                    Text("Customize the AlwaysContainer app switcher and floating control.")
+                    Text("Customize the AlwaysContainer Dock and floating control.")
                 }
 
                 Section {
@@ -380,9 +324,8 @@ def patch_tab_view(path: Path) -> None:
     )
     source = replace_once(
         source,
-        "        }\n        .downloadAlert(helper: downloadHelper)",
-        '''        }
-        .overlay {
+        "        .downloadAlert(helper: downloadHelper)",
+        '''        .overlay {
             if showACOnboarding {
                 ACOnboardingView {
                     acOnboardingCompleted = true
@@ -406,9 +349,7 @@ def patch_tab_view(path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, help="Path to the pinned LiveContainer checkout")
-    args = parser.parse_args()
-
-    upstream = args.upstream.resolve()
+    upstream = parser.parse_args().upstream.resolve()
     if not (upstream / "LiveContainer.xcodeproj/project.pbxproj").is_file():
         raise PatchError(f"Not a LiveContainer source tree: {upstream}")
 
@@ -418,42 +359,43 @@ def main() -> int:
         "dock": swift_ui / "MultitaskSupport/MultitaskDockView.swift",
         "settings": swift_ui / "Views/Settings/LCSettingsView.swift",
         "tab view": swift_ui / "Views/LCTabView.swift",
-        "app list": swift_ui / "Views/AppList/LCAppListView.swift",
         "guest controller header": swift_ui / "MultitaskSupport/DecoratedAppSceneViewController.h",
     }
     missing = [label for label, path in required.items() if not path.is_file()]
     if missing:
         raise PatchError("Missing expected upstream files: " + ", ".join(missing))
 
-    # Copy the AC module into the filesystem-synchronized SwiftUI source group.
-    source_module = Path(__file__).resolve().parents[1] / "Sources/AlwaysContainer.swift"
-    if not source_module.is_file():
-        raise PatchError(f"Missing AlwaysContainer source module: {source_module}")
-    destination_module = swift_ui / "AlwaysContainer.swift"
-    shutil.copy2(source_module, destination_module)
+    module = Path(__file__).resolve().parents[1] / "Sources/AlwaysContainer.swift"
+    if not module.is_file():
+        raise PatchError(f"Missing AlwaysContainer source module: {module}")
+    shutil.copy2(module, swift_ui / "AlwaysContainer.swift")
 
     patch_app_model(required["app model"])
     patch_dock(required["dock"])
     patch_settings(required["settings"])
     patch_tab_view(required["tab view"])
-    patch_app_list(required["app list"])
     patch_decorated_header(required["guest controller header"])
 
-    # Fail closed if one of the core changes is not present after patching.
+    dock_text = required["dock"].read_text(encoding="utf-8")
+    module_text = module.read_text(encoding="utf-8")
+    body_start = dock_text.find("public struct MultitaskDockSwiftView: View {")
+    body_text = dock_text[body_start:] if body_start >= 0 else ""
     checks = {
-        "forced multitasking": "ACRuntime.prepare()\n                multitask = true" in required["app model"].read_text(encoding="utf-8"),
-        "AlwaysContainer dock": "Image(systemName: \"infinity\")" in required["dock"].read_text(encoding="utf-8"),
+        "forced virtual-session launch": "multitask = true" in required["app model"].read_text(encoding="utf-8"),
+        "horizontal macOS Dock": "HStack(spacing: 8)" in body_text and "ScrollView(.horizontal" in body_text and 'Image(systemName: isHidden ? "eye.slash" : "infinity")' in dock_text,
+        "no Dock plus button": 'Image(systemName: "plus")' not in body_text,
+        "only one Dock style": "ACDockStyle" not in module_text and "Switcher style" not in module_text,
+        "dynamic links menu": "struct ACLinksView" in module_text and "branding/links" in module_text,
         "AlwaysContainer settings": "ACSettingsView()" in required["settings"].read_text(encoding="utf-8"),
         "first-run setup": "ACOnboardingView" in required["tab view"].read_text(encoding="utf-8"),
-        "inactive-only app library": "ACRuntime.inactiveLibraryKey" in required["app list"].read_text(encoding="utf-8"),
-        "per-session close action": "controller.closeWindow()" in required["dock"].read_text(encoding="utf-8") and "- (void)closeWindow;" in required["guest controller header"].read_text(encoding="utf-8"),
+        "per-session close action": "controller.closeWindow()" in body_text and "- (void)closeWindow;" in required["guest controller header"].read_text(encoding="utf-8"),
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
         raise PatchError("Post-patch verification failed: " + ", ".join(failed))
 
-    print("AlwaysContainer core patch applied successfully.")
-    print("Enabled: central virtual-session launch policy, existing-session focus, configurable floating Dock, styles, inactive-only app library, per-session close action, first-run setup.")
+    print("AlwaysContainer patch applied successfully.")
+    print("Enabled: automatic virtual sessions, macOS-style horizontal Dock only, no plus button, configurable floating position, dynamic GitHub links menu, and per-session close action.")
     return 0
 
 
