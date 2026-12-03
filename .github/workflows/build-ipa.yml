@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    name: Archive and package IPA
+    name: Build AlwaysContainer IPA
     runs-on: xcode-27
     timeout-minutes: 90
     env:
@@ -36,7 +36,7 @@ jobs:
         with:
           xcode-version: "27.2"
 
-      - name: Fetch pinned LiveContainer source and dependencies
+      - name: Fetch pinned upstream source and dependencies
         run: |
           set -euo pipefail
           mkdir -p "$(dirname "$UPSTREAM_DIR")"
@@ -47,11 +47,19 @@ jobs:
           test -f "$UPSTREAM_DIR/LiveContainer.xcodeproj/project.pbxproj"
           test -f "$UPSTREAM_DIR/.github/prepare_dependencies.sh"
           test -f "$UPSTREAM_DIR/.github/build_github.sh"
-          git -C "$UPSTREAM_DIR" rev-parse HEAD
+          test "$(git -C "$UPSTREAM_DIR" rev-parse HEAD)" = "$UPSTREAM_COMMIT"
           git -C "$UPSTREAM_DIR" submodule status --recursive
           xcodebuild -version
 
-      - name: Apply AlwaysContainer branding
+      - name: Apply AlwaysContainer application code
+        run: |
+          set -euo pipefail
+          python3 Scripts/apply_alwayscontainer.py "$UPSTREAM_DIR"
+          test -s "$UPSTREAM_DIR/LiveContainerSwiftUI/AlwaysContainer.swift"
+          grep -q 'ACRuntime.prepare()' "$UPSTREAM_DIR/LiveContainerSwiftUI/Models/LCAppModel.swift"
+          grep -q 'ACSettingsView()' "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift"
+
+      - name: Apply AlwaysContainer icon and display name
         run: python3 Scripts/prepare_branding.py "$UPSTREAM_DIR"
 
       - name: Prepare upstream dependencies
@@ -99,7 +107,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: Publish GitHub prerelease
+    name: Publish AlwaysContainer prerelease
     if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
