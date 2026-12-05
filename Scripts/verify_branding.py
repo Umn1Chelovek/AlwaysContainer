@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Verify AlwaysContainer bundle branding and embedded app-icon resources in IPA files."""
+"""Verify AlwaysContainer bundle branding and embedded app-icon resources in IPA files.
+
+Xcode may store app-bundle PNG resources in Apple's optimized CgBI PNG variant.
+CgBI places an Apple-specific chunk before IHDR and uses an Apple-specific image
+stream, so a standards-only PNG parser incorrectly rejects these valid resources.
+On the macOS build runner, use Apple's ImageIO-backed `sips` to decode and
+normalize each bundled icon before checking its format and dimensions.
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import plistlib
+import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
-import zlib
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_ICON_FILES = {
@@ -23,54 +29,51 @@ REQUIRED_ICON_FILES = {
 
 
 def read_png_dimensions(data: bytes, entry: str) -> tuple[int, int]:
-    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
-        raise RuntimeError(f"{entry} is not a valid PNG")
+    """Decode PNG using Apple's system decoder, including Xcode CgBI PNGs."""
+    if len(data) < 24 or data[:8] != PNG_SIGNATURE:
+        raise RuntimeError(f"{entry} does not have a PNG signature")
 
-    width, height = struct.unpack(">II", data[16:24])
-    position = 8
-    saw_ihdr = False
-    saw_iend = False
-    idat = bytearray()
+    sips = shutil.which("sips")
+    if not sips:
+        raise RuntimeError(
+            f"{entry}: Apple's sips decoder is required to validate bundled PNGs; "
+            "run this verification on the macOS Xcode runner"
+        )
 
-    while position + 12 <= len(data):
-        length = struct.unpack(">I", data[position:position + 4])[0]
-        chunk_type = data[position + 4:position + 8]
-        chunk_end = position + 12 + length
-        if chunk_end > len(data):
-            raise RuntimeError(f"{entry} has a truncated PNG chunk")
+    with tempfile.TemporaryDirectory(prefix="ac-icon-decode-") as temporary_directory:
+        source = Path(temporary_directory) / "embedded-icon.png"
+        normalized = Path(temporary_directory) / "decoded-icon.png"
+        source.write_bytes(data)
 
-        chunk_data = data[position + 8:position + 8 + length]
-        expected_crc = struct.unpack(">I", data[position + 8 + length:chunk_end])[0]
-        actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            raise RuntimeError(f"{entry} has a PNG checksum error in {chunk_type.decode('ascii', 'replace')}")
+        try:
+            subprocess.run(
+                [sips, "-s", "format", "png", str(source), "--out", str(normalized)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            inspection = subprocess.run(
+                [sips, "-g", "format", "-g", "pixelWidth", "-g", "pixelHeight", str(normalized)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            raise RuntimeError(f"{entry} could not be decoded by Apple's sips: {detail}") from exc
 
-        if chunk_type == b"IHDR":
-            if position != 8 or length != 13:
-                raise RuntimeError(f"{entry} has an invalid PNG header chunk")
-            saw_ihdr = True
-        elif chunk_type == b"IDAT":
-            idat.extend(chunk_data)
-        elif chunk_type == b"IEND":
-            saw_iend = True
-            position = chunk_end
-            break
-        position = chunk_end
+        format_match = re.search(r"^\s*format:\s*(\w+)\s*$", inspection, re.MULTILINE)
+        width_match = re.search(r"^\s*pixelWidth:\s*(\d+)\s*$", inspection, re.MULTILINE)
+        height_match = re.search(r"^\s*pixelHeight:\s*(\d+)\s*$", inspection, re.MULTILINE)
+        if not (normalized.is_file() and normalized.stat().st_size > 8):
+            raise RuntimeError(f"{entry} was not re-encoded by Apple's PNG decoder")
+        if not (format_match and width_match and height_match):
+            raise RuntimeError(f"{entry} returned incomplete image metadata from sips: {inspection}")
+        if format_match.group(1).lower() != "png":
+            raise RuntimeError(f"{entry} decoded to {format_match.group(1)!r}, expected PNG")
 
-    if not saw_ihdr or not saw_iend or not idat or width <= 0 or height <= 0:
-        raise RuntimeError(f"{entry} is missing required PNG chunks or dimensions")
-
-    try:
-        decompressor = zlib.decompressobj()
-        pixels = decompressor.decompress(bytes(idat)) + decompressor.flush()
-    except zlib.error as exc:
-        raise RuntimeError(f"{entry} contains invalid PNG image data: {exc}") from exc
-    if not pixels:
-        raise RuntimeError(f"{entry} contains empty PNG image data")
-    if not decompressor.eof:
-        raise RuntimeError(f"{entry} has a truncated PNG image stream")
-
-    return width, height
+        return int(width_match.group(1)), int(height_match.group(1))
 
 
 def verify_compiled_app_icon(ipa: zipfile.ZipFile, assets_car: str, ipa_path: str) -> None:
@@ -114,8 +117,6 @@ def verify_compiled_app_icon(ipa: zipfile.ZipFile, assets_car: str, ipa_path: st
         if not icon_entries:
             raise RuntimeError(f"{ipa_path}: compiled Assets.car does not contain AppIcon image renditions")
 
-        # All appearance PNGs are checked in the source catalogs before compilation;
-        # this confirms that the actual IPA contains the compiled primary icon.
         print(f"PASS: {ipa_path} — assetutil validated Assets.car and found {len(icon_entries)} AppIcon rendition(s)")
 
 
@@ -165,7 +166,7 @@ def verify_ipa(path: str) -> None:
 
         print(
             f"PASS: {path} — ZIP integrity, AlwaysContainer bundle name, AppIcon metadata, "
-            f"Assets.car, and {len(verified_icons)} valid icon PNG resources"
+            f"Assets.car, and {len(verified_icons)} decoded icon PNG resources"
         )
 
 
