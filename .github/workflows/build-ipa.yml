@@ -36,6 +36,9 @@ jobs:
         with:
           xcode-version: "27.2"
 
+      - name: Validate release scripts
+        run: python3 -m py_compile Scripts/apply_alwayscontainer.py Scripts/apply_release_polish.py Scripts/prepare_branding.py Scripts/verify_branding.py
+
       - name: Fetch pinned upstream source and dependencies
         run: |
           set -euo pipefail
@@ -58,6 +61,23 @@ jobs:
           test -s "$UPSTREAM_DIR/LiveContainerSwiftUI/AlwaysContainer.swift"
           grep -q 'ACRuntime.prepare()' "$UPSTREAM_DIR/LiveContainerSwiftUI/Models/LCAppModel.swift"
           grep -q 'ACSettingsView()' "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift"
+
+      - name: Apply release onboarding and Liquid Glass interface
+        run: python3 Scripts/apply_release_polish.py "$UPSTREAM_DIR"
+
+      - name: Parse patched Swift sources
+        run: |
+          set -euo pipefail
+          for source in \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/AlwaysContainer.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/LCTabView.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/AppList/LCAppBanner/LCAppBannerView.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/LCTweaksView.swift" \
+            "$UPSTREAM_DIR/LiveContainerSwiftUI/Views/LCAltStoreSourcesView.swift"; do
+            swiftc -frontend -parse "$source"
+          done
 
       - name: Apply AlwaysContainer icon and display name
         run: python3 Scripts/prepare_branding.py "$UPSTREAM_DIR"
@@ -95,6 +115,12 @@ jobs:
           test -s "$scheme+SideStore.ipa"
           cp "$scheme.ipa" "$GITHUB_WORKSPACE/AlwaysContainer.ipa"
           cp "$scheme+SideStore.ipa" "$GITHUB_WORKSPACE/AlwaysContainer+SideStore.ipa"
+
+      - name: Verify generated IPA files
+        working-directory: .
+        env:
+          AC_REQUIRE_ASSETUTIL: "1"
+        run: python3 Scripts/verify_branding.py AlwaysContainer.ipa AlwaysContainer+SideStore.ipa
 
       - name: Upload IPA artifacts
         uses: actions/upload-artifact@v7
